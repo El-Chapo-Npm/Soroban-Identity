@@ -26,7 +26,7 @@
     "date-fns": "^4.4.0",
     "framer-motion": "^14.14.0",
     "i18next": "^27.2.2",
-    "jspdf": "^2.5.2",
+    "jspdf": "^4.2.1",
     "jszip": "^3.10.1",
     "qrcode": "^1.5.4",
     "qrcode.react": "^4.2.0",
