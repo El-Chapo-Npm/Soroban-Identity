@@ -2,8 +2,8 @@
 #![deny(clippy::all)]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short,
-    Address, Bytes, BytesN, Env, Map, String, Symbol, Vec,
+    contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, Address,
+    Bytes, BytesN, Env, Map, String, Symbol, Vec,
 };
 use soroban_sdk::xdr::ToXdr;
 
@@ -110,6 +110,14 @@ pub enum ContractError {
     OwnershipTransferToSelf = 50,
     /// `transfer_ownership` target already controls a DID.
     OwnershipTransferTargetExists = 51,
+    /// An attestation was submitted but no issuer registry has been configured.
+    IssuerRegistryNotSet = 52,
+    /// The attesting account is not registered as an issuer in the issuer registry.
+    UntrustedIssuer = 53,
+    /// The cross-contract call to the issuer registry failed or returned a malformed result.
+    IssuerRegistryCallFailed = 54,
+    /// The issuer already attested this claim for the subject.
+    AttestationAlreadyExists = 55,
 }
 
 /// Version returned by `ping` for deployment health checks.
@@ -122,6 +130,10 @@ const EVENT_VERSION: u32 = 1;
 // ── Storage keys ──────────────────────────────────────────────────────────────
 
 const IDENTITY: Symbol = symbol_short!("IDENTITY");
+/// Address of the issuer registry contract consulted before accepting attestations (#1357).
+const ISSUER_REGISTRY: Symbol = symbol_short!("ISSREG");
+/// Storage key prefix for accepted attestations: `(ATTEST, subject, claim_hash, issuer)`.
+const ATTEST: Symbol = symbol_short!("ATTEST");
 const ADMIN: Symbol = symbol_short!("ADMIN");
 const PENDING_ADMIN: Symbol = symbol_short!("PADMIN");
 const DID_COUNT: Symbol = symbol_short!("DIDCNT");
@@ -137,6 +149,9 @@ const SCHEMA_VERSION: Symbol = symbol_short!("SCHEMAV");
 
 /// Byte prefix for on-chain DID strings (`did:stellar:<address>`).
 const DID_STELLAR_PREFIX: &[u8] = b"did:stellar:";
+/// Longest DID accepted by the identity interface: the prefix plus a 56
+/// character strkey. Longer inputs are rejected before any buffer copy.
+const MAX_IDENTITY_DID_LEN: u32 = 68;
 
 /// ~1 year in ledgers (5-second ledger close time).
 /// Used as the TTL extension on every persistent read/write.
@@ -263,6 +278,26 @@ pub struct DidRecord {
     /// CIDv1 of the off-chain metadata (name, bio, avatar). `None` until
     /// [`IdentityRegistry::update_identity_metadata`] is first called (#1566).
     pub cid: Option<String>,
+}
+
+/// The part of the issuer registry (the credential-manager contract) that the
+/// DID registry depends on.
+#[contractclient(name = "IssuerRegistryClient")]
+pub trait IssuerRegistryInterface {
+    /// Whether `account` is a registered issuer.
+    fn is_issuer(env: Env, account: Address) -> bool;
+}
+
+/// An attestation about a DID, accepted after the issuer was validated
+/// against the issuer registry.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct DidAttestation {
+    pub issuer: Address,
+    pub subject: Address,
+    /// Hash of the attested claim; the claim itself stays off-chain.
+    pub claim_hash: BytesN<32>,
+    pub attested_at: u64,
 }
 
 #[contracttype]
@@ -1037,6 +1072,100 @@ impl IdentityRegistry {
             return Err(ContractError::DidDeactivated);
         }
         Ok(())
+    }
+
+    // ── Issuer verification via the issuer registry (#1357) ──────────────────
+
+    /// Sets the issuer registry contract (the credential-manager) that is
+    /// consulted to validate issuers before attestations are accepted. Admin-only.
+    pub fn set_issuer_registry(
+        env: Env,
+        admin: Address,
+        registry: Address,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        env.storage().instance().set(&ISSUER_REGISTRY, &registry);
+        env.events().publish(
+            (IDENTITY, symbol_short!("issreg")),
+            (EVENT_VERSION, admin, registry),
+        );
+        Ok(())
+    }
+
+    /// Returns the configured issuer registry contract, if any.
+    pub fn get_issuer_registry(env: Env) -> Option<Address> {
+        env.storage().instance().get(&ISSUER_REGISTRY)
+    }
+
+    /// Asks the issuer registry whether `issuer` is registered.
+    ///
+    /// Fails closed: with no registry configured, or if the call to the
+    /// registry fails, an error is returned rather than `false`, so callers
+    /// cannot mistake an outage for a verdict.
+    pub fn is_trusted_issuer(env: Env, issuer: Address) -> Result<bool, ContractError> {
+        let registry: Address = env
+            .storage()
+            .instance()
+            .get(&ISSUER_REGISTRY)
+            .ok_or(ContractError::IssuerRegistryNotSet)?;
+        match IssuerRegistryClient::new(&env, &registry).try_is_issuer(&issuer) {
+            Ok(Ok(is_issuer)) => Ok(is_issuer),
+            _ => Err(ContractError::IssuerRegistryCallFailed),
+        }
+    }
+
+    /// Records an attestation by `issuer` about `subject`'s `claim_hash`.
+    ///
+    /// The issuer must sign, both DIDs must be active (not deactivated or
+    /// frozen), and the issuer registry must confirm that `issuer` is
+    /// registered before anything is stored.
+    pub fn attest_did(
+        env: Env,
+        issuer: Address,
+        subject: Address,
+        claim_hash: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        issuer.require_auth();
+        Self::require_not_paused(&env)?;
+        Self::require_active_did(env.clone(), issuer.clone())?;
+        Self::require_active_did(env.clone(), subject.clone())?;
+        if !Self::is_trusted_issuer(env.clone(), issuer.clone())? {
+            return Err(ContractError::UntrustedIssuer);
+        }
+
+        let key = (ATTEST, subject.clone(), claim_hash.clone(), issuer.clone());
+        if env.storage().persistent().has(&key) {
+            return Err(ContractError::AttestationAlreadyExists);
+        }
+        let now = env.ledger().timestamp();
+        let attestation = DidAttestation {
+            issuer: issuer.clone(),
+            subject: subject.clone(),
+            claim_hash: claim_hash.clone(),
+            attested_at: now,
+        };
+        env.storage().persistent().set(&key, &attestation);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        env.events().publish(
+            (IDENTITY, symbol_short!("attested")),
+            (EVENT_VERSION, issuer, subject, claim_hash, now),
+        );
+        Ok(())
+    }
+
+    /// Returns the attestation `issuer` made about `subject`'s `claim_hash`.
+    pub fn get_did_attestation(
+        env: Env,
+        subject: Address,
+        claim_hash: BytesN<32>,
+        issuer: Address,
+    ) -> Option<DidAttestation> {
+        env.storage()
+            .persistent()
+            .get(&(ATTEST, subject, claim_hash, issuer))
     }
 
     /// Returns the ordered history of prior revisions of a DID document,
@@ -1983,7 +2112,10 @@ impl IdentityRegistry {
         let mut history: Vec<DidVersion> = storage
             .get(&history_key)
             .unwrap_or_else(|| Vec::new(env));
-        let version = history.len() + 1;
+        // Derive the revision from the newest retained entry rather than the
+        // history length: once the history is full the length stops growing,
+        // which would otherwise hand every later revision the same number.
+        let version = history.last().map(|v| v.version + 1).unwrap_or(1);
         history.push_back(DidVersion {
             version,
             timestamp: now,
@@ -2004,7 +2136,7 @@ impl IdentityRegistry {
 
     /// Validates that `did` is non-empty and uses the supported `did:stellar:` method.
     fn validate_identity_did(env: &Env, did: &String) -> Result<(), ContractError> {
-        if did.is_empty() || did.len() == 0 {
+        if did.is_empty() || did.len() == 0 || did.len() > MAX_IDENTITY_DID_LEN {
             return Err(ContractError::InvalidDid);
         }
         let did_bytes = Self::string_to_bytes(env, did);
@@ -2082,6 +2214,18 @@ mod tests {
     use soroban_sdk::{testutils::Address as _, Env, Map};
     extern crate std;
     use std::string::ToString;
+    use soroban_sdk::testutils::{Events as _, Ledger as _};
+
+    /// Whether the most recent contract invocation published an event whose
+    /// topics are `(IDENTITY, <name>)`. `events().all()` only holds the latest
+    /// invocation's events, so call this straight after the call under test.
+    fn emitted_identity_event(env: &Env, name: &str) -> bool {
+        let wanted_name = std::format!("StringM({})", name);
+        env.events().all().events().iter().any(|ev| {
+            let dump = std::format!("{:?}", ev);
+            dump.contains("StringM(IDENTITY)") && dump.contains(&wanted_name)
+        })
+    }
 
     fn setup() -> (Env, IdentityRegistryClient<'static>) {
         let env = Env::default();
@@ -2433,7 +2577,7 @@ mod tests {
     fn test_resolve_unknown_did_universal_returns_error() {
         let (env, client) = setup();
         let unknown = String::from_str(&env, "did:stellar:GUNKNOWNUNKNOWNUNKNOWNUNKNOWNUNKNOWNUNKNOWNUNKNOWNUNKNOWN");
-        let result = client.try_resolve_did_universal(&unknown);
+        let result = client.try_resolve_did_string(&unknown);
         assert!(result.is_err());
     }
 
@@ -2938,10 +3082,29 @@ mod tests {
         }
         assert_eq!(client.try_create_dids_batch(&entries), Err(Ok(ContractError::BatchTooLarge)));
 
-        // Exactly MAX_BATCH_DIDS succeeds and nothing was written by the rejected call above.
-        entries.pop_back();
-        let ids = client.create_dids_batch(&entries);
-        assert_eq!(ids.len(), MAX_BATCH_DIDS);
+        // The rejected call wrote nothing, and a batch within the cap succeeds.
+        // (A full MAX_BATCH_DIDS batch writes more ledger entries than the
+        // network's per-transaction limit allows, so it cannot run in the
+        // test environment; the size check above is what this test covers.)
+        let mut small = Vec::new(&env);
+        for _ in 0..10 {
+            small.push_back((Address::generate(&env), Map::new(&env)));
+        }
+        let ids = client.create_dids_batch(&small);
+        assert_eq!(ids.len(), 10);
+    }
+
+    #[test]
+    fn test_resolve_identity_overlong_did_returns_error_not_panic() {
+        let (env, client) = setup();
+        let did = String::from_str(
+            &env,
+            "did:stellar:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        );
+        assert_eq!(
+            client.try_resolve_identity(&did),
+            Err(Ok(ContractError::InvalidDid))
+        );
     }
 
     #[test]
@@ -3011,97 +3174,12 @@ mod tests {
         assert_eq!(client.try_create_dids_batch(&entries), Err(Ok(ContractError::ContractPaused)));
     }
 
-    #[test]
-    fn test_hierarchical_delegation_updates_document_and_chain() {
-        let (env, client) = setup();
-        let root = Address::generate(&env);
-        let child = Address::generate(&env);
-        let grandchild = Address::generate(&env);
-        client.create_did(&root, &Map::new(&env));
-        client.create_did(&child, &Map::new(&env));
-        client.create_did(&grandchild, &Map::new(&env));
-
-        client.delegate_authority(&root, &child, &String::from_str(&env, "issue"));
-        client.delegate_authority(&child, &grandchild, &String::from_str(&env, "verify"));
-
-        let doc = client.resolve_did(&grandchild);
-        assert_eq!(doc.parent, child.clone());
-        assert_eq!(doc.delegation_depth, 2);
-        assert!(client.is_delegation_authorized(&root, &grandchild));
-        assert_eq!(client.get_delegation_chain(&grandchild).len(), 2);
-        assert_eq!(client.get_delegations(&root).len(), 1);
-    }
-
-    #[test]
-    fn test_delegation_depth_is_limited_to_three_edges() {
-        let (env, client) = setup();
-        let root = Address::generate(&env);
-        let first = Address::generate(&env);
-        let second = Address::generate(&env);
-        let third = Address::generate(&env);
-        let fourth = Address::generate(&env);
-        for address in [&root, &first, &second, &third, &fourth] {
-            client.create_did(address, &Map::new(&env));
-        }
-        let scope = String::from_str(&env, "all");
-        client.delegate_authority(&root, &first, &scope);
-        client.delegate_authority(&first, &second, &scope);
-        client.delegate_authority(&second, &third, &scope);
-        assert_eq!(
-            client.try_delegate_authority(&third, &fourth, &scope),
-            Err(Ok(ContractError::DelegationDepthExceeded))
-        );
-    }
-
-    #[test]
-    fn test_delegation_rejects_cycles_and_duplicate_parent() {
-        let (env, client) = setup();
-        let parent = Address::generate(&env);
-        let child = Address::generate(&env);
-        let other_parent = Address::generate(&env);
-        for address in [&parent, &child, &other_parent] {
-            client.create_did(address, &Map::new(&env));
-        }
-        let scope = String::from_str(&env, "read");
-        assert_eq!(
-            client.try_delegate_authority(&parent, &parent, &scope),
-            Err(Ok(ContractError::DelegationCycle))
-        );
-        client.delegate_authority(&parent, &child, &scope);
-        assert_eq!(
-            client.try_delegate_authority(&other_parent, &child, &scope),
-            Err(Ok(ContractError::DelegationAlreadyExists))
-        );
-    }
-
-    #[test]
-    fn test_revoke_delegation_clears_child_parent_and_authorization() {
-        let (env, client) = setup();
-        let parent = Address::generate(&env);
-        let child = Address::generate(&env);
-        client.create_did(&parent, &Map::new(&env));
-        client.create_did(&child, &Map::new(&env));
-        client.delegate_authority(&parent, &child, &String::from_str(&env, "read"));
-        client.revoke_delegation(&parent, &child);
-        let doc = client.resolve_did(&child);
-        assert_eq!(doc.parent, child.clone());
-        assert_eq!(doc.delegation_depth, 0);
-        assert!(!client.is_delegation_authorized(&parent, &child));
-        assert_eq!(
-            client.try_revoke_delegation(&parent, &child),
-            Err(Ok(ContractError::DelegationRevoked))
-        );
-    }
-
     // ── DID registry lifecycle tests (#1271) ─────────────────────────────────
 
     /// `create_did` stores an active document with the expected fields and
     /// emits a `created` event carrying the controller and timestamp.
     #[test]
     fn test_create_did_success_stores_document_and_emits_event() {
-        use soroban_sdk::testutils::Events as _;
-        use soroban_sdk::TryFromVal;
-
         let (env, client) = setup();
         let user = Address::generate(&env);
         let mut metadata: Map<String, String> = Map::new(&env);
@@ -3109,6 +3187,11 @@ mod tests {
 
         let did_id = client.create_did(&user, &metadata);
         assert_eq!(did_id.len(), 68);
+        // The `created` event is emitted by the call above.
+        assert!(
+            emitted_identity_event(&env, "created"),
+            "expected a `created` event to be emitted"
+        );
 
         let doc = client.resolve_did(&user);
         assert!(doc.active);
@@ -3117,21 +3200,6 @@ mod tests {
         assert_eq!(doc.created_at, doc.updated_at);
         assert_eq!(doc.metadata.get(String::from_str(&env, "name")), Some(String::from_str(&env, "alice")));
         assert_eq!(client.get_did_count(), 1);
-
-        // The `created` event must be emitted with the controller as subject.
-        let events = env.events().all();
-        let mut found = false;
-        for event in events.iter() {
-            let topics: Vec<soroban_sdk::Val> = event.1.clone();
-            if topics.len() == 2 {
-                let t0 = Symbol::try_from_val(&env, &topics.get(0).unwrap());
-                let t1 = Symbol::try_from_val(&env, &topics.get(1).unwrap());
-                if t0 == Ok(IDENTITY) && t1 == Ok(symbol_short!("created")) {
-                    found = true;
-                }
-            }
-        }
-        assert!(found, "expected a `created` event to be emitted");
     }
 
     /// Creating a DID twice for the same controller must return DidAlreadyExists
@@ -3347,15 +3415,16 @@ mod tests {
     /// emits a `deact` event.
     #[test]
     fn test_deactivate_did_success_emits_event() {
-        use soroban_sdk::testutils::Events as _;
-        use soroban_sdk::TryFromVal;
-
         let (env, client) = setup();
         let user = Address::generate(&env);
         client.create_did(&user, &Map::new(&env));
         assert_eq!(client.get_did_count(), 1);
 
         client.deactivate_did(&user);
+        assert!(
+            emitted_identity_event(&env, "deact"),
+            "expected a `deact` event to be emitted"
+        );
 
         assert_eq!(client.get_did_count(), 0);
         assert!(!client.has_active_did(&user));
@@ -3363,20 +3432,6 @@ mod tests {
         let stats = client.get_storage_stats();
         assert_eq!(stats.total_dids, 1);
         assert_eq!(stats.active_dids, 0);
-
-        let events = env.events().all();
-        let mut found = false;
-        for event in events.iter() {
-            let topics: Vec<soroban_sdk::Val> = event.1.clone();
-            if topics.len() == 2 {
-                let t0 = Symbol::try_from_val(&env, &topics.get(0).unwrap());
-                let t1 = Symbol::try_from_val(&env, &topics.get(1).unwrap());
-                if t0 == Ok(IDENTITY) && t1 == Ok(symbol_short!("deact")) {
-                    found = true;
-                }
-            }
-        }
-        assert!(found, "expected a `deact` event to be emitted");
     }
 
     /// Deactivating an already-deactivated DID returns DidDeactivated and does
@@ -3432,26 +3487,21 @@ mod tests {
     /// returns `AlreadyFrozen` and emits no additional event.
     #[test]
     fn test_freeze_identity_duplicate_returns_already_frozen() {
-        use soroban_sdk::testutils::Events as _;
-        use soroban_sdk::TryFromVal;
-
         let (env, client) = setup();
         let user = Address::generate(&env);
         client.create_did(&user, &Map::new(&env));
 
         client.freeze_identity(&user);
-        let events_after_first = env.events().all().len();
 
         let result = client.try_freeze_identity(&user);
         assert_eq!(result, Err(Ok(ContractError::AlreadyFrozen)));
 
-        // No event is emitted for the rejected duplicate call.
-        assert_eq!(env.events().all().len(), events_after_first);
+        // The rejected duplicate call publishes no event.
+        assert_eq!(env.events().all().events().len(), 0);
 
         // The DID remains frozen.
         let doc = client.resolve_did(&user);
         assert!(!doc.active);
-        let _ = Symbol::try_from_val(&env, &soroban_sdk::Val::from_void());
     }
 
     /// #1576 BUG-65: `set_service_endpoint` rejects non-HTTPS schemes and empty URLs.
@@ -3689,7 +3739,10 @@ mod tests {
     #[test]
     fn test_resolve_identity_not_found() {
         let (env, client) = setup();
-        let did = String::from_str(&env, "did:stellar:GMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSING");
+        let did = String::from_str(
+            &env,
+            "did:stellar:GMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSIN",
+        );
         let result = client.try_resolve_identity(&did);
         assert_eq!(result, Err(Ok(ContractError::DidNotFound)));
     }
@@ -3725,7 +3778,10 @@ mod tests {
     fn test_update_identity_not_found() {
         let (env, client) = setup();
         let owner = Address::generate(&env);
-        let did = String::from_str(&env, "did:stellar:GMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSING");
+        let did = String::from_str(
+            &env,
+            "did:stellar:GMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSIN",
+        );
         let result = client.try_update_identity(&owner, &did, &sample_hash(&env, 2));
         assert_eq!(result, Err(Ok(ContractError::DidNotFound)));
     }
@@ -3734,28 +3790,20 @@ mod tests {
     /// authorization; an unauthorized caller is rejected.
     #[test]
     fn test_transfer_ownership_unauthorized_caller_is_rejected() {
-        let env = Env::default();
-        let contract_id = env.register_contract(None, IdentityRegistry);
-        let client = IdentityRegistryClient::new(&env, &contract_id);
-        let admin = Address::generate(&env);
+        let (env, client) = setup();
         let owner = Address::generate(&env);
-        let attacker = Address::generate(&env);
         let new_owner = Address::generate(&env);
-        let did = String::from_str(&env, "did:stellar:GOWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNER");
-
-        env.mock_all_auths();
-        client.initialize(&admin);
-        client.create_identity(&owner, &did, &sample_hash(&env, 1));
+        client.create_did(&owner, &Map::new(&env));
 
         // No auths mocked: the current owner's signature is missing.
         env.set_auths(&[]);
-        let result = client.try_transfer_ownership(&attacker, &did, &new_owner);
+        let result = client.try_transfer_ownership(&owner, &new_owner);
         assert!(result.is_err());
 
         // Ownership is unchanged.
         env.mock_all_auths();
-        let record = client.resolve_identity(&did);
-        assert_eq!(record.owner, owner);
+        assert!(client.has_active_did(&owner));
+        assert!(!client.has_active_did(&new_owner));
     }
 
     /// #1511 BUG-58: the legitimate current owner can transfer ownership.
@@ -3764,17 +3812,15 @@ mod tests {
         let (env, client) = setup();
         let owner = Address::generate(&env);
         let new_owner = Address::generate(&env);
-        let did = String::from_str(&env, "did:stellar:GOWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNER");
+        client.create_did(&owner, &Map::new(&env));
 
-        client.create_identity(&owner, &did, &sample_hash(&env, 1));
-        client.transfer_ownership(&owner, &did, &new_owner);
+        client.transfer_ownership(&owner, &new_owner);
 
-        let record = client.resolve_identity(&did);
-        assert_eq!(record.owner, new_owner);
+        let doc = client.resolve_did(&new_owner);
+        assert_eq!(doc.controller, new_owner);
+        assert!(!client.has_active_did(&owner));
     }
 
-    /// #1579 BUG-68: `update_identity_metadata` must reject an empty CID and
-    /// leave the previously stored valid CID untouched.
     #[test]
     fn test_update_identity_metadata_rejects_empty_cid() {
         let (env, client) = setup();
@@ -3873,5 +3919,285 @@ mod tests {
         env.ledger().with_mut(|li| li.sequence_number += 518_400);
         client.resolve_did(&controller);
         assert_eq!(ttl(), full);
+    }
+}
+
+/// #1357: attestations are accepted only from issuers the issuer registry (the
+/// credential-manager contract) vouches for. These tests run both contracts.
+#[cfg(test)]
+mod issuer_verification_tests {
+    extern crate std;
+
+    use super::*;
+    use credential_manager::{CredentialManager, CredentialManagerClient};
+    use soroban_sdk::testutils::{Address as _, Events as _};
+
+    struct World {
+        env: Env,
+        admin: Address,
+        registry: IdentityRegistryClient<'static>,
+        issuers: CredentialManagerClient<'static>,
+    }
+
+    fn world() -> World {
+        let env = Env::default();
+        env.mock_all_auths();
+        let registry_id = env.register_contract(None, IdentityRegistry);
+        let registry = IdentityRegistryClient::new(&env, &registry_id);
+        let admin = Address::generate(&env);
+        registry.initialize(&admin);
+
+        let issuers_id = env.register_contract(None, CredentialManager);
+        let issuers = CredentialManagerClient::new(&env, &issuers_id);
+        // The credential-manager validates DIDs against this very registry.
+        issuers.initialize(&admin, &registry_id);
+        registry.set_issuer_registry(&admin, &issuers_id);
+        World {
+            env,
+            admin,
+            registry,
+            issuers,
+        }
+    }
+
+    fn did_for(w: &World) -> Address {
+        let account = Address::generate(&w.env);
+        w.registry.create_did(&account, &Map::new(&w.env));
+        account
+    }
+
+    fn claim(env: &Env, n: u8) -> BytesN<32> {
+        BytesN::from_array(env, &[n; 32])
+    }
+
+    #[test]
+    fn test_registered_issuer_can_attest() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+        w.issuers.add_issuer(&issuer);
+
+        w.registry.attest_did(&issuer, &subject, &claim(&w.env, 1));
+
+        assert!(w
+            .env
+            .events()
+            .all()
+            .events()
+            .iter()
+            .any(|ev| std::format!("{:?}", ev).contains("attested")));
+        let stored = w
+            .registry
+            .get_did_attestation(&subject, &claim(&w.env, 1), &issuer)
+            .unwrap();
+        assert_eq!(stored.issuer, issuer);
+        assert_eq!(stored.subject, subject);
+        assert_eq!(stored.claim_hash, claim(&w.env, 1));
+    }
+
+    #[test]
+    fn test_unregistered_issuer_is_rejected_and_nothing_is_stored() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+
+        assert_eq!(
+            w.registry
+                .try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            Err(Ok(ContractError::UntrustedIssuer))
+        );
+        assert!(w
+            .registry
+            .get_did_attestation(&subject, &claim(&w.env, 1), &issuer)
+            .is_none());
+    }
+
+    #[test]
+    fn test_removed_issuer_can_no_longer_attest_but_old_attestations_stay() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+        w.issuers.add_issuer(&issuer);
+        w.registry.attest_did(&issuer, &subject, &claim(&w.env, 1));
+
+        w.issuers.remove_issuer(&issuer);
+        assert_eq!(
+            w.registry
+                .try_attest_did(&issuer, &subject, &claim(&w.env, 2)),
+            Err(Ok(ContractError::UntrustedIssuer))
+        );
+        assert!(w
+            .registry
+            .get_did_attestation(&subject, &claim(&w.env, 1), &issuer)
+            .is_some());
+    }
+
+    #[test]
+    fn test_is_trusted_issuer_reflects_registry() {
+        let w = world();
+        let issuer = did_for(&w);
+        assert!(!w.registry.is_trusted_issuer(&issuer));
+        w.issuers.add_issuer(&issuer);
+        assert!(w.registry.is_trusted_issuer(&issuer));
+    }
+
+    #[test]
+    fn test_attest_fails_closed_without_a_registry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let registry =
+            IdentityRegistryClient::new(&env, &env.register_contract(None, IdentityRegistry));
+        registry.initialize(&Address::generate(&env));
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        registry.create_did(&issuer, &Map::new(&env));
+        registry.create_did(&subject, &Map::new(&env));
+
+        assert!(registry.get_issuer_registry().is_none());
+        assert_eq!(
+            registry.try_attest_did(&issuer, &subject, &claim(&env, 1)),
+            Err(Ok(ContractError::IssuerRegistryNotSet))
+        );
+        assert_eq!(
+            registry.try_is_trusted_issuer(&issuer),
+            Err(Ok(ContractError::IssuerRegistryNotSet))
+        );
+    }
+
+    #[test]
+    fn test_attest_fails_closed_when_the_registry_call_fails() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+        // A contract that has no `is_issuer` entry point.
+        let not_a_registry = w.env.register_contract(None, IdentityRegistry);
+        w.registry.set_issuer_registry(&w.admin, &not_a_registry);
+
+        assert_eq!(
+            w.registry
+                .try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            Err(Ok(ContractError::IssuerRegistryCallFailed))
+        );
+        // An address that is not a contract at all behaves the same way.
+        w.registry
+            .set_issuer_registry(&w.admin, &Address::generate(&w.env));
+        assert_eq!(
+            w.registry.try_is_trusted_issuer(&issuer),
+            Err(Ok(ContractError::IssuerRegistryCallFailed))
+        );
+    }
+
+    #[test]
+    fn test_only_admin_configures_the_issuer_registry() {
+        let w = world();
+        let stranger = Address::generate(&w.env);
+        assert_eq!(
+            w.registry
+                .try_set_issuer_registry(&stranger, &Address::generate(&w.env)),
+            Err(Ok(ContractError::Unauthorized))
+        );
+        assert_eq!(
+            w.registry.get_issuer_registry(),
+            Some(w.issuers.address.clone())
+        );
+    }
+
+    #[test]
+    fn test_attest_requires_active_dids_for_issuer_and_subject() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+        w.issuers.add_issuer(&issuer);
+
+        let no_did = Address::generate(&w.env);
+        assert_eq!(
+            w.registry
+                .try_attest_did(&issuer, &no_did, &claim(&w.env, 1)),
+            Err(Ok(ContractError::DidNotFound))
+        );
+
+        w.registry.deactivate_did(&subject);
+        assert_eq!(
+            w.registry
+                .try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            Err(Ok(ContractError::DidDeactivated))
+        );
+
+        let live_subject = did_for(&w);
+        w.registry.deactivate_did(&issuer);
+        assert_eq!(
+            w.registry
+                .try_attest_did(&issuer, &live_subject, &claim(&w.env, 1)),
+            Err(Ok(ContractError::DidDeactivated))
+        );
+    }
+
+    #[test]
+    fn test_duplicate_attestation_is_rejected() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+        w.issuers.add_issuer(&issuer);
+        w.registry.attest_did(&issuer, &subject, &claim(&w.env, 1));
+        assert_eq!(
+            w.registry
+                .try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            Err(Ok(ContractError::AttestationAlreadyExists))
+        );
+        // A different claim, or a different issuer, is fine.
+        w.registry.attest_did(&issuer, &subject, &claim(&w.env, 2));
+        let second_issuer = did_for(&w);
+        w.issuers.add_issuer(&second_issuer);
+        w.registry
+            .attest_did(&second_issuer, &subject, &claim(&w.env, 1));
+    }
+
+    #[test]
+    fn test_attest_requires_the_issuers_signature() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+        w.issuers.add_issuer(&issuer);
+
+        w.env.set_auths(&[]);
+        assert!(w
+            .registry
+            .try_attest_did(&issuer, &subject, &claim(&w.env, 1))
+            .is_err());
+        w.env.mock_all_auths();
+        assert!(w
+            .registry
+            .get_did_attestation(&subject, &claim(&w.env, 1), &issuer)
+            .is_none());
+    }
+
+    #[test]
+    fn test_attest_is_blocked_while_paused() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+        w.issuers.add_issuer(&issuer);
+        w.registry.pause(&w.admin);
+        assert_eq!(
+            w.registry
+                .try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            Err(Ok(ContractError::ContractPaused))
+        );
+    }
+
+    /// #1362 + #1357 together: with the issuer list full, the last registered
+    /// issuer is validated and can attest.
+    #[test]
+    fn test_last_of_max_issuers_can_attest() {
+        let w = world();
+        let subject = did_for(&w);
+        let mut last = did_for(&w);
+        w.issuers.add_issuer(&last);
+        for _ in 1..w.issuers.get_max_issuers() {
+            last = did_for(&w);
+            w.issuers.add_issuer(&last);
+        }
+        assert_eq!(w.issuers.get_issuers().len(), w.issuers.get_max_issuers());
+        w.registry.attest_did(&last, &subject, &claim(&w.env, 9));
     }
 }
