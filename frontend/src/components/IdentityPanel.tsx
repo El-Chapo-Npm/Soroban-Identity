@@ -24,7 +24,7 @@ import { useSorobanInvoke } from '../hooks/useSorobanInvoke';
 import { downloadIdentityExport } from '../utils/exportIdentity';
 import { RecoveryPhraseBackup } from './RecoveryPhraseBackup';
 import { ProfilePictureUpload } from './ProfilePictureUpload';
-import { ProgressiveAvatar } from './ProgressiveAvatar';
+import { ProfileHeader } from './ProfileHeader';
 import { avatarGatewayUrl } from '../utils/avatarUrl';
 import { avatarMetadata } from '../utils/avatarPlaceholder';
 import { IdentityClient, ReputationClient } from '../../../sdk/src';
@@ -1296,12 +1296,12 @@ export default function IdentityPanel({
       </div>
 
       <div className="card">
-        {resolvedAddress && avatarGatewayUrl(resolvedDoc?.metadata?.avatar) && (
-          <ProgressiveAvatar
+        {resolvedAddress && (
+          <ProfileHeader
             did={resolvedAddress}
-            src={avatarGatewayUrl(resolvedDoc?.metadata?.avatar)}
-            placeholder={resolvedDoc?.metadata?.avatarPlaceholder ?? null}
-            size={96}
+            avatarUrl={avatarGatewayUrl(resolvedDoc?.metadata?.avatar)}
+            avatarPlaceholder={resolvedDoc?.metadata?.avatarPlaceholder ?? null}
+            name={typeof resolvedDoc?.metadata?.name === 'string' ? resolvedDoc.metadata.name : null}
           />
         )}
         <ProfilePictureUpload
